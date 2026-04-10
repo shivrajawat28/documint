@@ -1,0 +1,84 @@
+@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Cal+Sans&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap");
+
+:root {
+  --dm-bg: #04080f;
+  --dm-text: #e4ecf7;
+  --dm-accent: #4f8ef7;
+  --dm-accent-glow: rgba(79, 142, 247, 0.25);
+  --dm-border: #1a2740;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-family: "Plus Jakarta Sans", sans-serif;
+  background: var(--dm-bg);
+  color: var(--dm-text);
+  overflow-x: hidden;
+  transition: background 0.4s ease, color 0.4s ease;
+  -webkit-font-smoothing: antialiased;
+}
+
+body,
+#root {
+  min-height: 100vh;
+}
+
+::selection {
+  background: var(--dm-accent-glow);
+  color: var(--dm-accent);
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--dm-border);
+  border-radius: 8px;
+}
+
+input,
+textarea,
+select,
+button {
+  font-family: "Plus Jakarta Sans", sans-serif;
+}
+
+button {
+  cursor: pointer;
+}
+
+select {
+  cursor: pointer;
+}
+
+* {
+  transition: background-color 0.3s ease, border-color 0.3s ease;
+}
+
+.no-transition * {
+  transition: none !important;
+}
+
+.documint-app {
+  min-height: 100vh;
+  background: var(--dm-bg);
+  color: var(--dm-text);
+  isolation: isolate;
+}
