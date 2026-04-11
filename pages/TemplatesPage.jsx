@@ -3,36 +3,30 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ArrowRight, BarChart2, Code, Factory, FilePlus, Scale } from "lucide-react";
 import ParallaxBlob from "../components/ParallaxBlob";
 import Reveal from "../components/Reveal";
+import { SECTORS } from "../data/sectors";
+import { getDocumentTypeLabel } from "../lib/localDb";
 import { getTheme } from "../theme";
 
-export default function TemplatesPage({ mode, setPage }) {
+export default function TemplatesPage({ mode, setPage, templates = [] }) {
   const theme = getTheme(mode);
-  const sectors = [
-    {
-      label: "Technology",
-      icon: <Code size={18} />,
-      color: theme.accent,
-      templates: ["SaaS MSA", "API License", "Developer NDA", "IP Assignment", "EULA Template", "Data Processing Addendum"],
-    },
-    {
-      label: "Legal",
-      icon: <Scale size={18} />,
-      color: theme.violet,
-      templates: ["MoU Template", "Service Agreement", "Equity Term Sheet", "Arbitration Clause", "NDA Template", "Shareholder Agreement"],
-    },
-    {
-      label: "Manufacturing",
-      icon: <Factory size={18} />,
-      color: theme.teal,
-      templates: ["Work Order", "Quality Spec", "Supply Agreement", "ISO Checklist", "Purchase Order", "Vendor Contract"],
-    },
-    {
-      label: "Finance",
-      icon: <BarChart2 size={18} />,
-      color: theme.success,
-      templates: ["Invoice Template", "Expense Report", "Budget Proposal", "Audit Report", "Payment Schedule", "Financial Statement"],
-    },
-  ];
+  const sectorIconMap = {
+    technology: <Code size={18} />,
+    legal: <Scale size={18} />,
+    manufacturing: <Factory size={18} />,
+    finance: <BarChart2 size={18} />,
+  };
+  const sectorColorMap = {
+    technology: theme.accent,
+    legal: theme.violet,
+    manufacturing: theme.teal,
+    finance: theme.success,
+  };
+  const sectors = SECTORS.map((sector) => ({
+    ...sector,
+    icon: sectorIconMap[sector.key],
+    color: sectorColorMap[sector.key],
+    templates: templates.filter((template) => template.sectorKey === sector.key),
+  }));
   const [active, setActive] = useState(0);
 
   return (
@@ -89,7 +83,7 @@ export default function TemplatesPage({ mode, setPage }) {
               </span>
             </h1>
             <p style={{ color: theme.textSec, fontSize: 15, maxWidth: 500, margin: "0 auto" }}>
-              Battle-tested templates across four major sectors. Select any to use as your starting point.
+              Institutional templates pulled live from the backend knowledge base. Select any sector to explore its active document library.
             </p>
           </div>
         </Reveal>
@@ -130,9 +124,9 @@ export default function TemplatesPage({ mode, setPage }) {
             transition={{ duration: 0.3 }}
             style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 16 }}
           >
-            {sectors[active].templates.map((templateName, index) => (
+            {(sectors[active].templates.length ? sectors[active].templates : [{ id: "empty", name: "No active template yet" }]).map((templateEntry, index) => (
               <motion.div
-                key={templateName}
+                key={templateEntry.id}
                 initial={{ opacity: 0, y: 18 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: index * 0.06 }}
@@ -149,7 +143,7 @@ export default function TemplatesPage({ mode, setPage }) {
                   cursor: "pointer",
                   transition: "all 0.25s",
                 }}
-                onClick={() => setPage("upload")}
+                onClick={() => templateEntry.id !== "empty" && setPage("upload")}
               >
                 <div
                   style={{
@@ -167,19 +161,28 @@ export default function TemplatesPage({ mode, setPage }) {
                 >
                   <FilePlus size={17} />
                 </div>
-                <div style={{ fontSize: 14, fontWeight: 700, color: theme.text, marginBottom: 6 }}>{templateName}</div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 4,
-                    color: sectors[active].color,
-                    fontSize: 12,
-                    fontWeight: 600,
-                  }}
-                >
-                  Use Template <ArrowRight size={11} />
-                </div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: theme.text, marginBottom: 6 }}>{templateEntry.name}</div>
+                {templateEntry.id === "empty" ? (
+                  <div style={{ color: theme.textMut, fontSize: 12 }}>Upload a DOCX template from the admin dashboard.</div>
+                ) : (
+                  <>
+                    <div style={{ color: theme.textSec, fontSize: 12, marginBottom: 6 }}>
+                      {getDocumentTypeLabel(templateEntry.documentType)} · v{templateEntry.version}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                        color: sectors[active].color,
+                        fontSize: 12,
+                        fontWeight: 600,
+                      }}
+                    >
+                      Use Template <ArrowRight size={11} />
+                    </div>
+                  </>
+                )}
               </motion.div>
             ))}
           </motion.div>

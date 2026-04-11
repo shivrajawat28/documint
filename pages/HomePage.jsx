@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowRight,
@@ -9,6 +10,7 @@ import {
   Layers,
   Shield,
   Sparkles,
+  X,
   Zap,
 } from "lucide-react";
 import AIVisualization from "../components/AIVisualization";
@@ -19,6 +21,8 @@ import { getTheme } from "../theme";
 
 export default function HomePage({ mode, setPage, user }) {
   const theme = getTheme(mode);
+  const [showHeroAd, setShowHeroAd] = useState(true);
+  const [showBottomAd, setShowBottomAd] = useState(true);
 
   const features = [
     {
@@ -61,6 +65,68 @@ export default function HomePage({ mode, setPage, user }) {
 
   return (
     <div style={{ position: "relative", overflow: "hidden" }}>
+      {showHeroAd && (
+        <motion.div
+          initial={{ opacity: 0, y: -18 }}
+          animate={{ opacity: 1, y: 0 }}
+          style={{
+            position: "fixed",
+            top: 84,
+            right: 24,
+            zIndex: 950,
+            width: "min(360px, calc(100vw - 32px))",
+            borderRadius: 22,
+            padding: "18px 18px 16px",
+            background: mode === "dark" ? "rgba(10,16,30,0.96)" : "rgba(255,251,244,0.96)",
+            border: `1px solid ${theme.border}`,
+            boxShadow: theme.shadow,
+            backdropFilter: "blur(18px)",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" }}>
+            <div>
+              <div style={{ fontSize: 11, fontWeight: 800, color: theme.accent, letterSpacing: "0.12em" }}>SPONSORED</div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: theme.text, marginTop: 8 }}>MintFlow Pro</div>
+              <div style={{ color: theme.textSec, fontSize: 13, lineHeight: 1.7, marginTop: 8 }}>
+                Fake ad banner: automate invoice follow-ups, founder reminders, and approval nudges in one click.
+              </div>
+            </div>
+            <button
+              onClick={() => setShowHeroAd(false)}
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 999,
+                border: `1px solid ${theme.border}`,
+                background: "transparent",
+                color: theme.textSec,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <button
+            style={{
+              marginTop: 14,
+              width: "100%",
+              padding: "11px 14px",
+              borderRadius: 12,
+              border: "none",
+              background: theme.grad,
+              color: "#fff",
+              fontSize: 13,
+              fontWeight: 700,
+            }}
+          >
+            Try Sponsored Demo
+          </button>
+        </motion.div>
+      )}
+
       <section
         style={{
           minHeight: "100vh",
@@ -340,6 +406,72 @@ export default function HomePage({ mode, setPage, user }) {
           </motion.div>
         </motion.div>
       </section>
+
+      {showBottomAd && (
+        <motion.div
+          initial={{ opacity: 0, y: 24 }}
+          animate={{ opacity: 1, y: 0 }}
+          style={{
+            position: "fixed",
+            left: 18,
+            right: 18,
+            bottom: 18,
+            zIndex: 920,
+            borderRadius: 18,
+            padding: "14px 18px",
+            background: mode === "dark" ? "rgba(11,18,32,0.96)" : "rgba(248,251,255,0.97)",
+            border: `1px solid ${theme.border}`,
+            boxShadow: theme.shadow,
+            backdropFilter: "blur(16px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 16,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 11, fontWeight: 800, color: theme.violet, letterSpacing: "0.12em" }}>PROMOTED PANEL</div>
+            <div style={{ color: theme.text, fontSize: 15, fontWeight: 700, marginTop: 4 }}>
+              Fake bottom ad: Launch 3 sector templates free this week
+            </div>
+            <div style={{ color: theme.textSec, fontSize: 13, marginTop: 4 }}>
+              Add thumbnail-rich templates for finance, legal, and manufacturing workflows.
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              style={{
+                padding: "10px 14px",
+                borderRadius: 11,
+                border: "none",
+                background: theme.grad,
+                color: "#fff",
+                fontSize: 13,
+                fontWeight: 700,
+              }}
+            >
+              Claim Offer
+            </button>
+            <button
+              onClick={() => setShowBottomAd(false)}
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 999,
+                border: `1px solid ${theme.border}`,
+                background: "transparent",
+                color: theme.textSec,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </motion.div>
+      )}
 
       <section style={{ padding: "100px 24px", position: "relative" }}>
         <div

@@ -39,12 +39,7 @@ export default function Navbar({ page, setPage, mode, setMode, user, onLogout })
   }, []);
 
   const navLinks = user
-    ? [
-        { id: "home", label: "Home" },
-        { id: "upload", label: "Upload" },
-        { id: "templates", label: "Templates" },
-        { id: "profile", label: user.role === "administrator" ? "Dashboard" : "Profile" },
-      ]
+    ? []
     : [
         { id: "home", label: "Home" },
         { id: "upload", label: "Upload" },
@@ -83,7 +78,7 @@ export default function Navbar({ page, setPage, mode, setMode, user, onLogout })
         }}
       >
         <button
-          onClick={() => setPage(user?.role === "administrator" ? "profile" : "home")}
+          onClick={() => setPage(user && user.role !== "user" ? "profile" : "home")}
           style={{
             background: "none",
             border: "none",
@@ -256,7 +251,7 @@ export default function Navbar({ page, setPage, mode, setMode, user, onLogout })
                       },
                       {
                         icon: <LayoutDashboard size={14} />,
-                        label: user.role === "administrator" ? "Admin Dashboard" : "Dashboard",
+                        label: user.role === "administrator" ? "Admin Dashboard" : user.role === "mentor" ? "Mentor Dashboard" : "Dashboard",
                         fn: () => {
                           setPage("profile");
                           setDropOpen(false);

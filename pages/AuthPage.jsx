@@ -14,7 +14,6 @@ import {
 import FormField from "../components/FormField";
 import ParallaxBlob from "../components/ParallaxBlob";
 import {
-  DEMO_ACCOUNTS,
   ROLE_LABELS,
   ROLE_OPTIONS,
   getLandingPageForUser,
@@ -77,8 +76,8 @@ export default function AuthPage({ mode, onAuthSuccess }) {
       nextErrors.email = "Valid email required";
     }
 
-    if (form.password.length < 6) {
-      nextErrors.password = "Minimum 6 characters";
+    if (form.password.length < 8) {
+      nextErrors.password = "Minimum 8 characters";
     }
 
     if (!isLogin && !form.role) {
@@ -99,10 +98,10 @@ export default function AuthPage({ mode, onAuthSuccess }) {
     clearPendingTimeouts();
     setLoading(true);
 
-    submitTimeoutRef.current = window.setTimeout(() => {
+    submitTimeoutRef.current = window.setTimeout(async () => {
       const result = isLogin
-        ? signInUser({ email: form.email, password: form.password })
-        : registerUser({
+        ? await signInUser({ email: form.email, password: form.password })
+        : await registerUser({
             name: form.name,
             email: form.email,
             password: form.password,
@@ -255,7 +254,7 @@ export default function AuthPage({ mode, onAuthSuccess }) {
                 <p style={{ color: theme.textSec, fontSize: 14 }}>
                   {isLogin
                     ? "Sign in to continue with tracked document workflows"
-                    : "Choose a role and start building your workflow locally"}
+                    : "Choose a role and start collaborating inside the live DocuMint workspace"}
                 </p>
               </div>
 
@@ -467,16 +466,12 @@ export default function AuthPage({ mode, onAuthSuccess }) {
                   border: `1px solid ${theme.border}`,
                 }}
               >
-                <div style={{ fontSize: 12, fontWeight: 800, color: theme.text, marginBottom: 10 }}>
-                  Demo accounts for local testing
+                <div style={{ fontSize: 12, fontWeight: 800, color: theme.text, marginBottom: 8 }}>
+                  Live backend authentication
                 </div>
-                <div style={{ display: "grid", gap: 8 }}>
-                  {DEMO_ACCOUNTS.map((account) => (
-                    <div key={account.email} style={{ fontSize: 12, color: theme.textSec }}>
-                      <span style={{ color: theme.text, fontWeight: 700 }}>{account.role}</span> · {account.email} ·{" "}
-                      <span style={{ color: theme.accent, fontWeight: 700 }}>{account.password}</span>
-                    </div>
-                  ))}
+                <div style={{ fontSize: 12, color: theme.textSec, lineHeight: 1.7 }}>
+                  Accounts now authenticate against the FastAPI backend with JWT sessions, role-aware access, and
+                  persistent workflow history.
                 </div>
               </div>
             </>
@@ -489,7 +484,7 @@ export default function AuthPage({ mode, onAuthSuccess }) {
           transition={{ delay: 0.4 }}
           style={{ marginTop: 20, display: "flex", justifyContent: "center", gap: 24 }}
         >
-          {["End-to-end encrypted", "Role-aware workflows", "Local tracking enabled"].map((tag) => (
+          {["JWT-secured access", "Role-aware workflows", "Live backend sync"].map((tag) => (
             <div key={tag} style={{ display: "flex", alignItems: "center", gap: 5, color: theme.textMut, fontSize: 11 }}>
               <Shield size={10} color={theme.teal} /> {tag}
             </div>

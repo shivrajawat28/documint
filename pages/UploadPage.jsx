@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AlertCircle,
   Check,
   CheckCircle,
   ChevronRight,
@@ -16,10 +17,17 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
+import AiChatPanel from "../components/AiChatPanel";
 import ParallaxBlob from "../components/ParallaxBlob";
-import { DOC_TYPES, MOCK_DATA, TEMPLATES } from "../data/uploadData";
 import { SECTORS } from "../data/sectors";
-import { createDocumentRequest } from "../lib/localDb";
+import {
+  downloadGeneratedDocument,
+  generateTrackedDocument,
+  listAvailableTemplates,
+  requestAiAutoFix,
+  uploadSourceDocument,
+  waitForDocumentProcessing,
+} from "../lib/localDb";
 import { getTheme } from "../theme";
 
 const SUPPORTED_EXTENSIONS = [".pdf", ".docx"];
@@ -27,6 +35,53 @@ const SUPPORTED_EXTENSIONS = [".pdf", ".docx"];
 function isSupportedFile(file) {
   const fileName = file?.name?.toLowerCase() ?? "";
   return SUPPORTED_EXTENSIONS.some((extension) => fileName.endsWith(extension));
+}
+
+function collectInsightItems(insights = {}) {
+  return [
+    ...(insights.cost_optimization || []),
+    ...(insights.missing_clauses || []),
+    ...(insights.improvement_tips || []),
+  ];
+}
+
+function denormalizeFieldsForEditor(extractedData = {}) {
+  const entries = Object.entries(extractedData || {});
+  if (!entries.length) {
+    return { "Company Name": "", Service: "", Amount: "", Date: "", "Payment Terms": "" };
+  }
+  return entries.reduce((accumulator, [key, value]) => {
+    accumulator[key.replace(/_/g, " ").replace(/\b\w/g, (character) => character.toUpperCase())] = value;
+    return accumulator;
+  }, {});
+}
+
+function normalizeEditorFields(fields = {}) {
+  return Object.entries(fields || {}).reduce((accumulator, [key, value]) => {
+    const normalizedKey = String(key).trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    if (normalizedKey) {
+      accumulator[normalizedKey] = value;
+    }
+    return accumulator;
+  }, {});
+}
+
+function collectValidationIssues(validation = {}) {
+  return [...(validation.errors || []), ...(validation.warnings || [])];
+}
+
+function buildValidationPrompt(errorMessage, validation = {}) {
+  const lines = [errorMessage];
+  if (validation.errors?.length) {
+    lines.push("", "Errors:");
+    validation.errors.slice(0, 5).forEach((item) => lines.push(`- ${item}`));
+  }
+  if (validation.warnings?.length) {
+    lines.push("", "Warnings:");
+    validation.warnings.slice(0, 3).forEach((item) => lines.push(`- ${item}`));
+  }
+  lines.push("", "Do you want to force generation anyway?");
+  return lines.join("\n");
 }
 
 function SectorCard({ sector, selected, mode, theme, onClick }) {
@@ -65,54 +120,55 @@ function SectorCard({ sector, selected, mode, theme, onClick }) {
   );
 }
 
-export default function UploadPage({ mode, user, sectorTemplates = [], setPage, onDocumentCreated }) {
+export default function UploadPage({
+  mode,
+  user,
+  sectorTemplates = [],
+  setPage,
+  onDocumentCreated,
+  resumeDocument = null,
+  onResumeConsumed,
+}) {
   const theme = getTheme(mode);
   const [stage, setStage] = useState("idle");
   const [dragActive, setDragActive] = useState(false);
   const [fileName, setFileName] = useState("");
   const [procStep, setProcStep] = useState(0);
-  const [fields, setFields] = useState({ ...MOCK_DATA });
+  const [fields, setFields] = useState({});
   const [sectorKey, setSectorKey] = useState("");
-  const [docType, setDocType] = useState("");
   const [template, setTemplate] = useState("");
   const [editMode, setEditMode] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [currentDocument, setCurrentDocument] = useState(null);
+  const [processingDocId, setProcessingDocId] = useState(null);
+  const [availableTemplates, setAvailableTemplates] = useState([]);
+  const [failedThumbnailIds, setFailedThumbnailIds] = useState({});
+  const [aiFixing, setAiFixing] = useState(false);
+  const [aiFixChanges, setAiFixChanges] = useState([]);
+  const [aiFixedFields, setAiFixedFields] = useState([]);
   const inputRef = useRef(null);
   const processingRef = useRef({ intervalId: null, completionId: null });
 
   const templateOptions = useMemo(() => {
-    const baseTemplates = (TEMPLATES[docType] || ["Modern", "Formal", "Minimal"]).map((name) => ({
-      name,
-      source: "base",
-      description:
-        name === (TEMPLATES[docType] || [])[0]
-          ? "Built-in default template"
-          : "Standard document layout",
+    return availableTemplates.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      source: entry.metadata?.default ? "base" : "admin",
+      description: `${entry.documentTypeLabel} · ${entry.sectorLabel} · v${entry.version}`,
+      documentType: entry.documentType,
+      documentTypeLabel: entry.documentTypeLabel,
+      thumbnailUrl: entry.thumbnailUrl,
     }));
+  }, [availableTemplates]);
 
-    const adminTemplates = sectorTemplates
-      .filter((entry) => entry.sectorKey === sectorKey)
-      .map((entry) => ({
-        name: entry.name,
-        source: "admin",
-        description: `Admin-added ${entry.sectorLabel} template`,
-      }));
-
-    const deduped = [];
-    const seen = new Set();
-
-    [...baseTemplates, ...adminTemplates].forEach((entry) => {
-      const key = entry.name.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        deduped.push(entry);
-      }
-    });
-
-    return deduped;
-  }, [docType, sectorKey, sectorTemplates]);
+  const normalizedEditorFields = useMemo(() => normalizeEditorFields(fields), [fields]);
+  const validationIssues = useMemo(() => collectValidationIssues(currentDocument?.validation || {}), [currentDocument?.validation]);
+  const missingFieldKeys = useMemo(
+    () => new Set((currentDocument?.validation?.missing_fields || []).map((field) => String(field || "").toLowerCase())),
+    [currentDocument?.validation?.missing_fields],
+  );
+  const fixedFieldKeys = useMemo(() => new Set(aiFixedFields), [aiFixedFields]);
 
   const procSteps = [
     { label: "Parsing document structure...", icon: <FileText size={14} />, color: theme.accent },
@@ -145,34 +201,94 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
     }
   };
 
-  const startProcessing = (file) => {
+  const loadTemplatesForSector = async (nextSectorKey, preferredTemplateId = null) => {
+    const resolvedTemplates = await listAvailableTemplates({ sectorKey: nextSectorKey });
+    setAvailableTemplates(resolvedTemplates);
+    setFailedThumbnailIds({});
+    if (preferredTemplateId && resolvedTemplates.some((entry) => entry.id === preferredTemplateId)) {
+      setTemplate(String(preferredTemplateId));
+    }
+    return resolvedTemplates;
+  };
+
+  const startProcessing = async (file) => {
     clearProcessingTimers();
     setUploadError("");
     setFileName(file.name);
-    setFields({ ...MOCK_DATA });
+    setFields({});
     setSectorKey("");
-    setDocType("");
     setTemplate("");
     setEditMode(false);
     setPreviewOpen(false);
     setCurrentDocument(null);
+    setProcessingDocId(null);
+    setAvailableTemplates([]);
+    setFailedThumbnailIds({});
+    setAiFixChanges([]);
+    setAiFixedFields([]);
+    setAiFixing(false);
     setStage("processing");
     setProcStep(0);
 
     let stepIndex = 0;
     processingRef.current.intervalId = window.setInterval(() => {
-      stepIndex += 1;
+      stepIndex = Math.min(stepIndex + 1, procSteps.length);
       setProcStep(stepIndex);
+    }, 900);
 
-      if (stepIndex >= procSteps.length) {
-        clearProcessingTimers();
-        processingRef.current.completionId = window.setTimeout(() => {
-          setStage("extracted");
-          setFields({ ...MOCK_DATA });
-          processingRef.current.completionId = null;
-        }, 500);
+    const uploadResult = await uploadSourceDocument({ file });
+    if (!uploadResult.ok) {
+      clearProcessingTimers();
+      setStage("idle");
+      setUploadError(uploadResult.error);
+      return;
+    }
+
+    setProcessingDocId(uploadResult.document.doc_id);
+
+    try {
+      const workflow = await waitForDocumentProcessing(uploadResult.document.doc_id);
+      clearProcessingTimers();
+      setProcStep(procSteps.length);
+      if (workflow.processing_status === "failed") {
+        setStage("idle");
+        setUploadError(workflow.processing_error || "Document processing failed.");
+        return;
       }
-    }, 950);
+      processingRef.current.completionId = window.setTimeout(() => {
+        setStage("extracted");
+        setFields(denormalizeFieldsForEditor(workflow.extracted_data || {}));
+        setAiFixChanges([]);
+        setAiFixedFields([]);
+        setAiFixing(false);
+        setCurrentDocument({
+          backendId: workflow.doc_id,
+          id: workflow.tracking_id || `REQ-${String(workflow.doc_id).padStart(4, "0")}`,
+          sectorLabel: workflow.sector_label || "Pending Sector",
+          sectorKey: workflow.sector_key || "",
+          docTypeKey: workflow.document_type || "",
+          docType: workflow.document_type || "Document",
+          template: workflow.template_name || "Template Pending",
+          templateId: workflow.template_id ?? null,
+          statusLabel: workflow.status === "approved" ? "Approved" : workflow.status === "rejected" ? "Needs Changes" : "Pending Review",
+          approvalNote: "Extraction completed. Review and continue.",
+          extractedData: workflow.extracted_data || {},
+          validation: workflow.validation || {},
+          insights: workflow.insights || {},
+          fieldMapping: workflow.field_mapping || {},
+          generatedFilename: workflow.generated_filename,
+          generatedPath: workflow.generated_path,
+          version: workflow.version,
+          processingStatus: workflow.processing_status,
+          status: workflow.status,
+        });
+        processingRef.current.completionId = null;
+      }, 400);
+    } catch (error) {
+      clearProcessingTimers();
+      setStage("idle");
+      setUploadError(error.message || "Processing timed out. Please try again.");
+    }
   };
 
   const handleSelectedFile = (file) => {
@@ -204,50 +320,177 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
     clearProcessingTimers();
     setStage("idle");
     setFileName("");
-    setDocType("");
     setTemplate("");
     setSectorKey("");
     setProcStep(0);
     setEditMode(false);
     setPreviewOpen(false);
     setUploadError("");
-    setFields({ ...MOCK_DATA });
+    setFields({});
     setCurrentDocument(null);
+    setProcessingDocId(null);
+    setAvailableTemplates([]);
+    setFailedThumbnailIds({});
+    setAiFixChanges([]);
+    setAiFixedFields([]);
+    setAiFixing(false);
   };
 
-  const advance = () => {
+  useEffect(() => {
+    if (!resumeDocument?.backendId) {
+      return;
+    }
+
+    const initializeResumeState = async () => {
+      clearProcessingTimers();
+      setUploadError("");
+      setFileName(resumeDocument.fileName || "");
+      setFields(denormalizeFieldsForEditor(resumeDocument.extractedData || {}));
+      setSectorKey(resumeDocument.sectorKey || "");
+      setTemplate(resumeDocument.templateId ? String(resumeDocument.templateId) : "");
+      setEditMode(true);
+      setPreviewOpen(false);
+      setCurrentDocument(resumeDocument);
+      setProcessingDocId(resumeDocument.backendId);
+      setFailedThumbnailIds({});
+      setAiFixChanges([]);
+      setAiFixedFields([]);
+      setAiFixing(false);
+
+      if (resumeDocument.sectorKey) {
+        try {
+          await loadTemplatesForSector(resumeDocument.sectorKey, resumeDocument.templateId || null);
+          setStage("extracted");
+        } catch (error) {
+          setAvailableTemplates([]);
+          setStage("extracted");
+          setUploadError(error.message || "Unable to load sector templates.");
+        }
+      } else {
+        setAvailableTemplates([]);
+        setStage("extracted");
+      }
+    };
+
+    initializeResumeState();
+    onResumeConsumed?.();
+  }, [resumeDocument?.backendId]);
+
+  const handleAiAutoFix = async () => {
+    if (!currentDocument || aiFixing) {
+      return;
+    }
+
+    setAiFixing(true);
+    setUploadError("");
+
+    const response = await requestAiAutoFix({
+      doc_id: currentDocument.backendId || processingDocId,
+      extracted_data: normalizedEditorFields,
+      errors: validationIssues,
+      document_type: currentDocument.docTypeKey || null,
+      sector_key: sectorKey || currentDocument.sectorKey || null,
+    });
+
+    setAiFixing(false);
+
+    if (!response.ok) {
+      setUploadError(response.error || "Unable to apply AI fixes.");
+      return;
+    }
+
+    const result = response.result || {};
+    const nextFixedData = result.fixed_data || normalizedEditorFields;
+    const nextValidation = result.validation || currentDocument.validation || {};
+    const nextInsights = result.insights || currentDocument.insights || {};
+    const nextFieldMapping = result.field_mapping || currentDocument.fieldMapping || {};
+    const changedFields =
+      result.applied_fields?.length > 0
+        ? result.applied_fields
+        : Object.keys(nextFixedData).filter(
+            (fieldKey) => String(normalizedEditorFields[fieldKey] || "") !== String(nextFixedData[fieldKey] || ""),
+          );
+
+    setFields(denormalizeFieldsForEditor(nextFixedData));
+    setAiFixChanges(result.changes || []);
+    setAiFixedFields(changedFields);
+    setCurrentDocument((existingDocument) =>
+      existingDocument
+        ? {
+            ...existingDocument,
+            extractedData: nextFixedData,
+            fields: denormalizeFieldsForEditor(nextFixedData),
+            validation: nextValidation,
+            insights: nextInsights,
+            fieldMapping: nextFieldMapping,
+            approvalNote:
+              result.changes?.length > 0
+                ? "AI fixes applied. Review the highlighted fields, then continue to generation."
+                : existingDocument.approvalNote,
+          }
+        : existingDocument,
+    );
+  };
+
+  const advance = async () => {
     if (stage === "extracted") {
       setStage("sectorsel");
       return;
     }
 
     if (stage === "sectorsel" && sectorKey) {
-      setStage("typesel");
-      return;
-    }
-
-    if (stage === "typesel" && docType) {
+      try {
+        await loadTemplatesForSector(sectorKey, currentDocument?.templateId || null);
+      } catch (error) {
+        setUploadError(error.message || "Unable to load templates.");
+        return;
+      }
       setStage("templatesel");
       return;
     }
 
     if (stage === "templatesel" && template) {
-      const result = createDocumentRequest({
-        user,
+      const selectedTemplate = templateOptions.find((entry) => String(entry.id) === String(template));
+      const result = await generateTrackedDocument({
+        docId: processingDocId,
+        documentType: selectedTemplate?.documentType || currentDocument?.docTypeKey || "invoice",
+        templateId: selectedTemplate?.id,
         sectorKey,
-        docType,
-        template,
-        fileName,
         fields,
       });
 
       if (!result.ok) {
-        setUploadError(result.error);
-        setPage("auth");
+        const shouldForce = window.confirm(buildValidationPrompt(result.error, result.validation || {}));
+        if (!shouldForce) {
+          setUploadError(
+            result.validation?.errors?.length
+              ? `${result.error} ${result.validation.errors.slice(0, 2).join(" ")}`
+              : result.error,
+          );
+          return;
+        }
+        const forcedResult = await generateTrackedDocument({
+          docId: processingDocId,
+          documentType: selectedTemplate?.documentType || currentDocument?.docTypeKey || "invoice",
+          templateId: selectedTemplate?.id,
+          sectorKey,
+          fields,
+          forceGenerate: true,
+        });
+        if (!forcedResult.ok) {
+          setUploadError(forcedResult.error);
+          return;
+        }
+        const refreshedDocument = forcedResult.snapshot.documents.find(
+          (document) => document.backendId === processingDocId,
+        );
+        setCurrentDocument(refreshedDocument || null);
+        onDocumentCreated?.(forcedResult.snapshot);
+        setStage("preview");
         return;
       }
-
-      setCurrentDocument(result.document);
+      const refreshedDocument = result.snapshot.documents.find((document) => document.backendId === processingDocId);
+      setCurrentDocument(refreshedDocument || null);
       onDocumentCreated?.(result.snapshot);
       setStage("preview");
     }
@@ -258,7 +501,6 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
     "AI Processing",
     "Review Data",
     "Sector",
-    "Document Type",
     "Template",
     "Preview",
   ];
@@ -267,9 +509,8 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
     processing: 1,
     extracted: 2,
     sectorsel: 3,
-    typesel: 4,
-    templatesel: 5,
-    preview: 6,
+    templatesel: 4,
+    preview: 5,
   };
   const currentStep = stageMap[stage] || 0;
 
@@ -602,29 +843,43 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
             <motion.div key="extracted" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
               <div
                 style={{
-                  padding: "16px 20px",
-                  borderRadius: 12,
+                  padding: "18px 20px",
+                  borderRadius: 16,
                   marginBottom: 20,
-                  background: theme.successLo,
-                  border: `1px solid ${theme.success}44`,
+                  background: theme.gradSoft,
+                  border: `1px solid ${theme.border}`,
                   display: "flex",
                   alignItems: "center",
                   gap: 12,
+                  flexWrap: "wrap",
                 }}
               >
                 <CheckCircle size={20} color={theme.success} />
                 <div>
                   <div style={{ color: theme.text, fontWeight: 700, fontSize: 14 }}>
-                    Extraction complete - {Object.keys(fields).length} fields prepared
+                    Extraction complete - {Object.keys(fields).length} fields prepared for review
                   </div>
                   <div style={{ color: theme.textSec, fontSize: 12, marginTop: 2 }}>
-                    {fileName} · Review the extracted data before assigning sector and template
+                    {fileName} · Validate, fix, and continue to sector and template selection
                   </div>
+                </div>
+                <div
+                  style={{
+                    marginLeft: "auto",
+                    padding: "6px 10px",
+                    borderRadius: 999,
+                    background: validationIssues.length > 0 ? theme.dangerLo : theme.successLo,
+                    color: validationIssues.length > 0 ? theme.danger : theme.success,
+                    fontSize: 11,
+                    fontWeight: 800,
+                    letterSpacing: "0.04em",
+                  }}
+                >
+                  {validationIssues.length > 0 ? `${validationIssues.length} issues flagged` : "Ready for next step"}
                 </div>
                 <button
                   onClick={() => setEditMode((currentValue) => !currentValue)}
                   style={{
-                    marginLeft: "auto",
                     padding: "7px 14px",
                     borderRadius: 8,
                     background: editMode ? theme.accentLo : "transparent",
@@ -643,102 +898,346 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
 
               <div
                 style={{
-                  borderRadius: 20,
-                  overflow: "hidden",
-                  background: mode === "dark" ? theme.card : theme.surface,
-                  border: `1px solid ${theme.border}`,
-                  marginBottom: 20,
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+                  gap: 20,
+                  alignItems: "start",
                 }}
               >
-                <div
-                  style={{
-                    padding: "14px 22px",
-                    borderBottom: `1px solid ${theme.border}`,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 10,
-                    background: mode === "dark" ? "#ffffff03" : "#f9fbff",
-                  }}
-                >
-                  <FileText size={15} color={theme.accent} />
-                  <span style={{ fontWeight: 700, color: theme.text, fontSize: 14 }}>Extracted Document Fields</span>
-                </div>
-                <div style={{ padding: "20px 22px" }}>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 12 }}>
-                    {Object.entries(fields).map(([key, value]) => (
-                      <div
-                        key={key}
+                <div style={{ display: "grid", gap: 20 }}>
+                  <div
+                    style={{
+                      borderRadius: 20,
+                      overflow: "hidden",
+                      background: mode === "dark" ? theme.card : theme.surface,
+                      border: `1px solid ${theme.border}`,
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "16px 20px",
+                        borderBottom: `1px solid ${theme.border}`,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        background: mode === "dark" ? "#ffffff03" : "#f9fbff",
+                      }}
+                    >
+                      <div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <AlertCircle size={15} color={validationIssues.length > 0 ? theme.danger : theme.success} />
+                          <span style={{ fontWeight: 700, color: theme.text, fontSize: 14 }}>Validation Review</span>
+                        </div>
+                        <div style={{ color: theme.textSec, fontSize: 12, marginTop: 4 }}>
+                          AI detected issues from extracted data and document context.
+                        </div>
+                      </div>
+                      <motion.button
+                        onClick={handleAiAutoFix}
+                        disabled={validationIssues.length === 0 || aiFixing}
+                        whileHover={validationIssues.length > 0 && !aiFixing ? { scale: 1.02 } : {}}
+                        whileTap={validationIssues.length > 0 && !aiFixing ? { scale: 0.98 } : {}}
                         style={{
-                          padding: "12px 14px",
-                          borderRadius: 11,
-                          background: mode === "dark" ? "#ffffff04" : "#f4f7fd",
-                          border: `1px solid ${editMode ? `${theme.accent}44` : theme.border}`,
+                          padding: "10px 14px",
+                          borderRadius: 10,
+                          border: "none",
+                          background: validationIssues.length === 0 || aiFixing ? theme.border : theme.grad,
+                          color: validationIssues.length === 0 || aiFixing ? theme.textMut : "#fff",
+                          fontSize: 13,
+                          fontWeight: 700,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          cursor: validationIssues.length === 0 || aiFixing ? "not-allowed" : "pointer",
                         }}
                       >
-                        <div style={{ fontSize: 10, color: theme.textMut, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 5 }}>
-                          {key}
-                        </div>
-                        {editMode ? (
-                          <input
-                            value={value}
-                            onChange={(event) =>
-                              setFields((currentFields) => ({ ...currentFields, [key]: event.target.value }))
-                            }
-                            style={{
-                              width: "100%",
-                              background: "none",
-                              border: "none",
-                              color: theme.text,
-                              fontSize: 13,
-                              fontWeight: 600,
-                              outline: "none",
-                            }}
-                          />
+                        {aiFixing ? (
+                          <motion.div animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 1, ease: "linear" }}>
+                            <Loader size={15} />
+                          </motion.div>
                         ) : (
-                          <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>{value}</div>
+                          <Sparkles size={15} />
                         )}
+                        {aiFixing ? "Fixing..." : "Fix with AI"}
+                      </motion.button>
+                    </div>
+
+                    <div style={{ padding: "18px 20px", display: "grid", gap: 14 }}>
+                      {currentDocument?.validation?.errors?.length > 0 && (
+                        <div
+                          style={{
+                            padding: "14px 16px",
+                            borderRadius: 14,
+                            background: theme.dangerLo,
+                            border: `1px solid ${theme.danger}33`,
+                            display: "grid",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 800, color: theme.danger, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                            Errors
+                          </div>
+                          {currentDocument.validation.errors.map((error) => (
+                            <div key={error} style={{ color: theme.textSec, fontSize: 13, lineHeight: 1.6 }}>
+                              {error}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {currentDocument?.validation?.warnings?.length > 0 && (
+                        <div
+                          style={{
+                            padding: "14px 16px",
+                            borderRadius: 14,
+                            background: `${theme.warning}14`,
+                            border: `1px solid ${theme.warning}33`,
+                            display: "grid",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 800, color: theme.warning, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                            Warnings
+                          </div>
+                          {currentDocument.validation.warnings.map((warning) => (
+                            <div key={warning} style={{ color: theme.textSec, fontSize: 13, lineHeight: 1.6 }}>
+                              {warning}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {validationIssues.length === 0 && (
+                        <div
+                          style={{
+                            padding: "14px 16px",
+                            borderRadius: 14,
+                            background: theme.successLo,
+                            border: `1px solid ${theme.success}33`,
+                            color: theme.textSec,
+                            fontSize: 13,
+                            lineHeight: 1.6,
+                          }}
+                        >
+                          No blocking issues were detected. You can continue or ask the assistant for a quick document summary.
+                        </div>
+                      )}
+
+                      {aiFixChanges.length > 0 && (
+                        <div
+                          style={{
+                            padding: "14px 16px",
+                            borderRadius: 14,
+                            background: theme.successLo,
+                            border: `1px solid ${theme.success}33`,
+                            display: "grid",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 800, color: theme.success, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                            AI Fixes Applied
+                          </div>
+                          {aiFixChanges.map((change) => (
+                            <div key={change} style={{ color: theme.textSec, fontSize: 13, lineHeight: 1.6 }}>
+                              {change}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      borderRadius: 20,
+                      overflow: "hidden",
+                      background: mode === "dark" ? theme.card : theme.surface,
+                      border: `1px solid ${theme.border}`,
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "14px 22px",
+                        borderBottom: `1px solid ${theme.border}`,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        background: mode === "dark" ? "#ffffff03" : "#f9fbff",
+                      }}
+                    >
+                      <FileText size={15} color={theme.accent} />
+                      <span style={{ fontWeight: 700, color: theme.text, fontSize: 14 }}>Extracted Document Fields</span>
+                    </div>
+                    <div style={{ padding: "20px 22px" }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 12 }}>
+                        {Object.entries(fields).map(([key, value]) => {
+                          const fieldKey =
+                            Object.keys(normalizeEditorFields({ [key]: value }))[0] ||
+                            String(key).trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+                          const isMissing = missingFieldKeys.has(fieldKey);
+                          const isFixed = fixedFieldKeys.has(fieldKey);
+                          const fieldBorder = isFixed
+                            ? `${theme.success}55`
+                            : isMissing
+                              ? `${theme.danger}55`
+                              : editMode
+                                ? `${theme.accent}44`
+                                : theme.border;
+                          const fieldBackground = isFixed
+                            ? theme.successLo
+                            : isMissing
+                              ? theme.dangerLo
+                              : mode === "dark"
+                                ? "#ffffff04"
+                                : "#f4f7fd";
+
+                          return (
+                            <motion.div
+                              key={key}
+                              animate={isFixed ? { scale: [1, 1.01, 1] } : { scale: 1 }}
+                              transition={{ duration: 0.35 }}
+                              style={{
+                                padding: "12px 14px",
+                                borderRadius: 14,
+                                background: fieldBackground,
+                                border: `1px solid ${fieldBorder}`,
+                                boxShadow: isFixed ? `0 0 0 1px ${theme.success}22` : "none",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                                <div style={{ fontSize: 10, color: theme.textMut, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" }}>
+                                  {key}
+                                </div>
+                                {isFixed && (
+                                  <span
+                                    style={{
+                                      padding: "3px 7px",
+                                      borderRadius: 999,
+                                      background: `${theme.success}18`,
+                                      color: theme.success,
+                                      fontSize: 10,
+                                      fontWeight: 800,
+                                    }}
+                                  >
+                                    AI fixed
+                                  </span>
+                                )}
+                                {!isFixed && isMissing && (
+                                  <span
+                                    style={{
+                                      padding: "3px 7px",
+                                      borderRadius: 999,
+                                      background: `${theme.danger}18`,
+                                      color: theme.danger,
+                                      fontSize: 10,
+                                      fontWeight: 800,
+                                    }}
+                                  >
+                                    Missing
+                                  </span>
+                                )}
+                              </div>
+                              {editMode ? (
+                                <input
+                                  value={value}
+                                  onChange={(event) =>
+                                    setFields((currentFields) => ({ ...currentFields, [key]: event.target.value }))
+                                  }
+                                  style={{
+                                    width: "100%",
+                                    background: "none",
+                                    border: "none",
+                                    color: theme.text,
+                                    fontSize: 13,
+                                    fontWeight: 600,
+                                    outline: "none",
+                                  }}
+                                />
+                              ) : (
+                                <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>{value || "N/A"}</div>
+                              )}
+                            </motion.div>
+                          );
+                        })}
                       </div>
-                    ))}
+                    </div>
+                  </div>
+
+                  {!!collectInsightItems(currentDocument?.insights).length && (
+                    <div
+                      style={{
+                        padding: "16px 18px",
+                        borderRadius: 16,
+                        background: `${theme.violet}12`,
+                        border: `1px solid ${theme.violet}33`,
+                        display: "grid",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 11, fontWeight: 800, color: theme.violet, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                        AI Suggestions
+                      </div>
+                      {collectInsightItems(currentDocument?.insights).slice(0, 4).map((item) => (
+                        <div key={item} style={{ color: theme.textSec, fontSize: 13, lineHeight: 1.6 }}>
+                          {item}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div style={{ display: "flex", gap: 12 }}>
+                    <motion.button
+                      onClick={advance}
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.98 }}
+                      style={{
+                        flex: 1,
+                        padding: "13px",
+                        borderRadius: 11,
+                        background: theme.grad,
+                        border: "none",
+                        color: "#fff",
+                        fontSize: 14,
+                        fontWeight: 700,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 8,
+                      }}
+                    >
+                      Select Sector <ChevronRight size={16} />
+                    </motion.button>
+                    <button
+                      onClick={reset}
+                      style={{
+                        padding: "13px 20px",
+                        borderRadius: 11,
+                        background: "transparent",
+                        border: `1px solid ${theme.border}`,
+                        color: theme.textSec,
+                        fontSize: 13,
+                        fontWeight: 500,
+                      }}
+                    >
+                      Reset
+                    </button>
                   </div>
                 </div>
-              </div>
 
-              <div style={{ display: "flex", gap: 12 }}>
-                <motion.button
-                  onClick={advance}
-                  whileHover={{ scale: 1.03 }}
-                  whileTap={{ scale: 0.97 }}
-                  style={{
-                    flex: 1,
-                    padding: "13px",
-                    borderRadius: 11,
-                    background: theme.grad,
-                    border: "none",
-                    color: "#fff",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 8,
-                  }}
-                >
-                  Select Sector <ChevronRight size={16} />
-                </motion.button>
-                <button
-                  onClick={reset}
-                  style={{
-                    padding: "13px 20px",
-                    borderRadius: 11,
-                    background: "transparent",
-                    border: `1px solid ${theme.border}`,
-                    color: theme.textSec,
-                    fontSize: 13,
-                    fontWeight: 500,
-                  }}
-                >
-                  Reset
-                </button>
+                <AiChatPanel
+                  theme={theme}
+                  docId={currentDocument?.backendId || processingDocId}
+                  documentType={currentDocument?.docTypeKey || null}
+                  sectorKey={sectorKey || currentDocument?.sectorKey || null}
+                  extractedData={currentDocument?.extractedData || normalizedEditorFields}
+                  validationIssues={validationIssues}
+                  onFixWithAi={handleAiAutoFix}
+                  isFixing={aiFixing}
+                  fixApplied={aiFixChanges.length > 0}
+                  fixChanges={aiFixChanges}
+                />
               </div>
             </motion.div>
           )}
@@ -794,107 +1293,10 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                     cursor: sectorKey ? "pointer" : "not-allowed",
                   }}
                 >
-                  Select Document Type <ChevronRight size={16} />
+                  View Sector Templates <ChevronRight size={16} />
                 </motion.button>
                 <button
                   onClick={() => setStage("extracted")}
-                  style={{
-                    padding: "13px 20px",
-                    borderRadius: 11,
-                    background: "transparent",
-                    border: `1px solid ${theme.border}`,
-                    color: theme.textSec,
-                    fontSize: 13,
-                  }}
-                >
-                  Back
-                </button>
-              </div>
-            </motion.div>
-          )}
-
-          {stage === "typesel" && (
-            <motion.div key="typesel" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-              <div
-                style={{
-                  borderRadius: 22,
-                  padding: "36px 32px",
-                  background: mode === "dark" ? theme.card : theme.surface,
-                  border: `1px solid ${theme.border}`,
-                  marginBottom: 20,
-                }}
-              >
-                <h3 style={{ fontSize: 18, fontWeight: 700, color: theme.text, marginBottom: 6 }}>Select document type</h3>
-                <p style={{ color: theme.textSec, fontSize: 13, marginBottom: 28 }}>
-                  Your selected sector will be paired with the document type for dashboard tracking and approval review.
-                </p>
-
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 12 }}>
-                  {DOC_TYPES.map((type) => (
-                    <motion.button
-                      key={type}
-                      whileHover={{ scale: 1.03, borderColor: theme.accent }}
-                      whileTap={{ scale: 0.97 }}
-                      onClick={() => setDocType(type)}
-                      style={{
-                        padding: "18px 14px",
-                        borderRadius: 14,
-                        background: docType === type ? theme.accentLo : mode === "dark" ? "#ffffff04" : "#f6f9ff",
-                        border: `1.5px solid ${docType === type ? theme.accent : theme.border}`,
-                        color: docType === type ? theme.accent : theme.textSec,
-                        fontSize: 13,
-                        fontWeight: 600,
-                        textAlign: "center",
-                        display: "grid",
-                        gap: 10,
-                        justifyItems: "center",
-                      }}
-                    >
-                      <div
-                        style={{
-                          width: 36,
-                          height: 36,
-                          borderRadius: 10,
-                          background: docType === type ? `${theme.accent}22` : `${theme.textMut}11`,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          color: docType === type ? theme.accent : theme.textMut,
-                        }}
-                      >
-                        <FileText size={17} />
-                      </div>
-                      {type}
-                    </motion.button>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{ display: "flex", gap: 12 }}>
-                <motion.button
-                  onClick={advance}
-                  disabled={!docType}
-                  whileHover={docType ? { scale: 1.03 } : {}}
-                  style={{
-                    flex: 1,
-                    padding: "13px",
-                    borderRadius: 11,
-                    background: docType ? theme.grad : theme.border,
-                    border: "none",
-                    color: docType ? "#fff" : theme.textMut,
-                    fontSize: 14,
-                    fontWeight: 700,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 8,
-                    cursor: docType ? "pointer" : "not-allowed",
-                  }}
-                >
-                  Select Template <ChevronRight size={16} />
-                </motion.button>
-                <button
-                  onClick={() => setStage("sectorsel")}
                   style={{
                     padding: "13px 20px",
                     borderRadius: 11,
@@ -923,25 +1325,25 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
               >
                 <h3 style={{ fontSize: 18, fontWeight: 700, color: theme.text, marginBottom: 6 }}>Select a template</h3>
                 <p style={{ color: theme.textSec, fontSize: 13, marginBottom: 28 }}>
-                  Built-in document templates and admin-added sector templates are both available here before you generate the tracked output.
+                  Sector-specific templates appear here directly after sector selection. Choose one and DocuMint will use its mapped document type automatically.
                 </p>
 
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: 16 }}>
                   {templateOptions.map((templateOption, index) => {
-                    const templateName = templateOption.name;
+                    const templateId = String(templateOption.id);
                     const previewColors = [theme.accent, theme.violet, theme.teal];
 
                     return (
                       <motion.button
-                        key={templateName}
+                        key={templateId}
                         whileHover={{ scale: 1.03, y: -3 }}
                         whileTap={{ scale: 0.97 }}
-                        onClick={() => setTemplate(templateName)}
+                        onClick={() => setTemplate(templateId)}
                         style={{
                           padding: 0,
                           borderRadius: 16,
                           overflow: "hidden",
-                          border: `2px solid ${template === templateName ? previewColors[index % 3] : theme.border}`,
+                          border: `2px solid ${template === templateId ? previewColors[index % 3] : theme.border}`,
                           background: "none",
                           textAlign: "left",
                           cursor: "pointer",
@@ -951,32 +1353,45 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                           style={{
                             height: 120,
                             background: theme.bgAlt,
-                            padding: 14,
                             position: "relative",
                             borderBottom: `1px solid ${theme.border}`,
+                            overflow: "hidden",
                           }}
                         >
-                          <div style={{ width: "60%", height: 6, borderRadius: 3, background: previewColors[index % 3], marginBottom: 8, opacity: 0.8 }} />
-                          <div style={{ width: "90%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 5 }} />
-                          <div style={{ width: "75%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 5 }} />
-                          <div style={{ width: "85%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 12 }} />
-                          <div style={{ display: "flex", gap: 6 }}>
-                            {[40, 55, 45].map((width, chipIndex) => (
-                              <div
-                                key={chipIndex}
-                                style={{
-                                  flex: `0 0 ${width}px`,
-                                  height: 18,
-                                  borderRadius: 4,
-                                  background: chipIndex === 0 ? `${previewColors[index % 3]}33` : theme.border,
-                                }}
-                              />
-                            ))}
-                          </div>
+                          {templateOption.thumbnailUrl && !failedThumbnailIds[templateId] ? (
+                            <img
+                              src={templateOption.thumbnailUrl}
+                              alt={templateOption.name}
+                              onError={() =>
+                                setFailedThumbnailIds((current) => ({ ...current, [templateId]: true }))
+                              }
+                              style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                            />
+                          ) : (
+                            <div style={{ padding: 14 }}>
+                              <div style={{ width: "60%", height: 6, borderRadius: 3, background: previewColors[index % 3], marginBottom: 8, opacity: 0.8 }} />
+                              <div style={{ width: "90%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 5 }} />
+                              <div style={{ width: "75%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 5 }} />
+                              <div style={{ width: "85%", height: 3, borderRadius: 2, background: theme.border, marginBottom: 12 }} />
+                              <div style={{ display: "flex", gap: 6 }}>
+                                {[40, 55, 45].map((width, chipIndex) => (
+                                  <div
+                                    key={chipIndex}
+                                    style={{
+                                      flex: `0 0 ${width}px`,
+                                      height: 18,
+                                      borderRadius: 4,
+                                      background: chipIndex === 0 ? `${previewColors[index % 3]}33` : theme.border,
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          )}
                         </div>
                         <div style={{ padding: "12px 14px", background: mode === "dark" ? theme.card : theme.surface }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                            <div style={{ fontSize: 13, fontWeight: 700, color: theme.text }}>{templateName}</div>
+                            <div style={{ fontSize: 13, fontWeight: 700, color: theme.text }}>{templateOption.name}</div>
                             {templateOption.source === "admin" && (
                               <span
                                 style={{
@@ -996,6 +1411,9 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                           </div>
                           <div style={{ fontSize: 11, color: theme.textMut, marginTop: 2 }}>
                             {templateOption.description}
+                          </div>
+                          <div style={{ fontSize: 11, color: previewColors[index % 3], fontWeight: 700, marginTop: 6 }}>
+                            {templateOption.documentTypeLabel}
                           </div>
                         </div>
                       </motion.button>
@@ -1028,7 +1446,7 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                   Generate Tracked Output <Sparkles size={15} />
                 </motion.button>
                 <button
-                  onClick={() => setStage("typesel")}
+                  onClick={() => setStage("sectorsel")}
                   style={{
                     padding: "13px 20px",
                     borderRadius: 11,
@@ -1094,7 +1512,7 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                     ))}
                   </div>
                   <span style={{ flex: 1, textAlign: "center", fontSize: 12, color: theme.textMut, fontWeight: 600 }}>
-                    {docType} - {template}
+                    {currentDocument.docType} - {currentDocument.template}
                   </span>
                   <button
                     onClick={() => setEditMode((currentValue) => !currentValue)}
@@ -1140,80 +1558,80 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                     overflowY: previewOpen ? "visible" : "auto",
                   }}
                 >
-                  <div style={{ fontFamily: "'Plus Jakarta Sans', sans-serif", maxWidth: 560, margin: "0 auto" }}>
+                  <div style={{ fontFamily: "'Plus Jakarta Sans', sans-serif", maxWidth: 640, margin: "0 auto" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 28, paddingBottom: 20, borderBottom: `2px solid ${theme.accent}` }}>
                       <div>
                         <div style={{ fontSize: 24, fontWeight: 900, letterSpacing: "-0.5px", color: theme.text, textTransform: "uppercase" }}>
-                          {docType}
+                          {currentDocument.docType}
                         </div>
                         <div style={{ color: theme.accent, fontSize: 13, fontWeight: 600, marginTop: 3 }}>{currentDocument.id}</div>
                       </div>
                       <div style={{ textAlign: "right" }}>
-                        <div style={{ fontWeight: 800, fontSize: 15, color: theme.text }}>{fields["Company Name"]}</div>
+                        <div style={{ fontWeight: 800, fontSize: 15, color: theme.text }}>{currentDocument.template}</div>
                         <div style={{ fontSize: 12, color: theme.textMut, marginTop: 2 }}>{currentDocument.sectorLabel} workflow</div>
                       </div>
                     </div>
 
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 24 }}>
-                      {[
-                        ["Bill To", fields["Client Name"]],
-                        ["Service", fields.Service],
-                        ["Issue Date", fields["Issue Date"]],
-                        ["Due Date", fields["Due Date"]],
-                      ].map(([key, value]) => (
-                        <div key={key}>
-                          <div style={{ fontSize: 10, color: theme.textMut, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4 }}>{key}</div>
-                          {editMode ? (
-                            <input
-                              value={value || ""}
-                              readOnly
-                              style={{
-                                fontSize: 13,
-                                fontWeight: 600,
-                                color: theme.text,
-                                background: "none",
-                                border: `1px solid ${theme.accent}44`,
-                                borderRadius: 5,
-                                padding: "4px 8px",
-                                width: "100%",
-                                outline: "none",
-                              }}
-                            />
-                          ) : (
-                            <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>{value}</div>
-                          )}
+                    {currentDocument.validation?.errors?.length > 0 && (
+                      <div style={{ padding: "14px 16px", borderRadius: 10, background: theme.dangerLo, border: `1px solid ${theme.danger}22`, marginBottom: 18 }}>
+                        <div style={{ fontSize: 11, color: theme.danger, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 8 }}>Validation Errors</div>
+                        <div style={{ display: "grid", gap: 6 }}>
+                          {currentDocument.validation.errors.map((error) => (
+                            <div key={error} style={{ fontSize: 13, color: theme.textSec }}>
+                              {error}
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
+                      </div>
+                    )}
+
+                    {currentDocument.validation?.warnings?.length > 0 && (
+                      <div style={{ padding: "14px 16px", borderRadius: 10, background: `${theme.warning}14`, border: `1px solid ${theme.warning}22`, marginBottom: 18 }}>
+                        <div style={{ fontSize: 11, color: theme.warning, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 8 }}>Warnings</div>
+                        <div style={{ display: "grid", gap: 6 }}>
+                          {currentDocument.validation.warnings.map((warning) => (
+                            <div key={warning} style={{ fontSize: 13, color: theme.textSec }}>
+                              {warning}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {!!collectInsightItems(currentDocument.insights).length && (
+                      <div style={{ padding: "14px 16px", borderRadius: 10, background: `${theme.violet}12`, border: `1px solid ${theme.violet}22`, marginBottom: 18 }}>
+                        <div style={{ fontSize: 11, color: theme.violet, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 8 }}>AI Suggestions</div>
+                        <div style={{ display: "grid", gap: 6 }}>
+                          {collectInsightItems(currentDocument.insights).map((suggestion) => (
+                            <div key={suggestion} style={{ fontSize: 13, color: theme.textSec }}>
+                              {suggestion}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     <div style={{ borderRadius: 10, overflow: "hidden", border: `1px solid ${theme.border}`, marginBottom: 20 }}>
                       <div style={{ background: theme.accentLo, padding: "10px 16px", display: "grid", gridTemplateColumns: "1fr auto", gap: 16 }}>
                         <span style={{ fontSize: 11, fontWeight: 700, color: theme.accent, textTransform: "uppercase", letterSpacing: "0.08em" }}>
-                          Description
+                          Extracted Field
                         </span>
                         <span style={{ fontSize: 11, fontWeight: 700, color: theme.accent, textTransform: "uppercase", letterSpacing: "0.08em" }}>
-                          Amount
+                          Value
                         </span>
                       </div>
-                      {[
-                        ["Professional Services", fields.Amount],
-                        ["GST (18%)", fields["Tax (GST 18%)"]],
-                      ].map(([label, value], index) => (
-                        <div key={index} style={{ padding: "10px 16px", display: "grid", gridTemplateColumns: "1fr auto", borderTop: `1px solid ${theme.border}` }}>
+                      {Object.entries(fields).map(([label, value], index) => (
+                        <div key={`${label}-${index}`} style={{ padding: "10px 16px", display: "grid", gridTemplateColumns: "1fr auto", borderTop: `1px solid ${theme.border}`, gap: 16 }}>
                           <span style={{ fontSize: 13, color: theme.textSec }}>{label}</span>
-                          <span style={{ fontSize: 13, color: theme.text, fontWeight: 600 }}>{value}</span>
+                          <span style={{ fontSize: 13, color: theme.text, fontWeight: 600, textAlign: "right" }}>{value || "N/A"}</span>
                         </div>
                       ))}
-                      <div style={{ padding: "12px 16px", borderTop: `2px solid ${theme.border}`, display: "grid", gridTemplateColumns: "1fr auto", background: mode === "dark" ? "#ffffff05" : "#f4f7fd" }}>
-                        <span style={{ fontWeight: 800, fontSize: 14, color: theme.text }}>Total Due</span>
-                        <span style={{ fontWeight: 800, fontSize: 16, color: theme.accent }}>{fields["Total Due"]}</span>
-                      </div>
                     </div>
 
                     <div style={{ padding: "14px 16px", borderRadius: 10, background: theme.accentLo, border: `1px solid ${theme.accent}22` }}>
-                      <div style={{ fontSize: 11, color: theme.textMut, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4 }}>Payment Terms</div>
+                      <div style={{ fontSize: 11, color: theme.textMut, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4 }}>Workflow Summary</div>
                       <div style={{ fontSize: 13, color: theme.textSec }}>
-                        {fields["Payment Terms"]} · {fields["Bank Account"]}
+                        Version {currentDocument.version} · {currentDocument.processingStatus} processing · {currentDocument.approvalNote}
                       </div>
                     </div>
                   </div>
@@ -1224,6 +1642,12 @@ export default function UploadPage({ mode, user, sectorTemplates = [], setPage, 
                 <motion.button
                   whileHover={{ scale: 1.03, y: -1 }}
                   whileTap={{ scale: 0.97 }}
+                  onClick={() =>
+                    downloadGeneratedDocument(
+                      currentDocument.backendId,
+                      currentDocument.generatedFilename || `${currentDocument.id}.docx`,
+                    )
+                  }
                   style={{
                     flex: 1,
                     minWidth: 160,
